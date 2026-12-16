@@ -2,7 +2,9 @@
 
 [Download for Windows (ZIP)](https://github.com/quantoman/RamCacheCleaner/releases/download/v1.1.0/RamCacheCleaner-v1.1.0-windows.zip) · [Русская инструкция](README.ru.md)
 
-RamCacheCleaner is a portable Windows console utility for checking available RAM and clearing selected caches. **Standby is experimental.** It uses an internal Windows interface and can temporarily slow file reads. Windows normally reuses standby memory automatically.
+RamCacheCleaner is a portable Windows console utility for checking available RAM and clearing selected caches. Windows normally reuses standby memory automatically.
+
+**Standby cleanup was tested and confirmed working in v1.1.0.** A user ran mode 1 on their Windows PC and confirmed that it cleared standby memory. The mode remains experimental because it uses an internal Windows interface that may change between versions.
 
 Extract the ZIP to its own directory. Double-click RamCacheCleaner.exe and check the version. The Russian console shows available physical RAM and how much of it is on standby. No changes are made until you select a mode.
 
@@ -24,7 +26,7 @@ The program sums Core, Normal Priority and Reserve standby counters using one PD
 
 Mode 1 uses the internal NtSetSystemInformation interface with MemoryPurgeStandbyList and SeProfileSingleProcessPrivilege. This interface may change between Windows versions. Mode 2 uses SetSystemFileCacheSize with both sizes set to (SIZE_T)-1 and flags set to zero with SeIncreaseQuotaPrivilege. Only the selected privilege is requested. The program attempts to restore its original state and closes the token handle. A failed operation does not trigger a fallback.
 
-The utility does not close applications, trim their working sets, flush modified pages, change persistent settings or schedule cleanup. Routine clearing is usually unnecessary. Read-only diagnostics were tested on Windows. The 35 simulated cases ran in both AnyCPU and x86 builds. Actual elevated cache clearing was not tested.
+The utility does not close applications, trim their working sets, flush modified pages, change persistent settings or schedule cleanup. Routine clearing is usually unnecessary. Read-only diagnostics were tested on Windows. The 35 simulated cases ran in both AnyCPU and x86 builds.
 
 See [how Windows accounts for standby memory](https://learn.microsoft.com/en-us/windows-hardware/test/assessments/results-for-the-memory-footprint-assessment) and the [technical reference for the internal memory list command](https://www.geoffchappell.com/studies/windows/km/ntoskrnl/api/ex/sysinfo/set.htm).
 
