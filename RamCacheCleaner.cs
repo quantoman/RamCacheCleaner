@@ -7,8 +7,8 @@ using System.Text;
 
 [assembly: AssemblyTitle("RamCacheCleaner")]
 [assembly: AssemblyDescription("Windows file system cache flush utility")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 internal static partial class RamCacheCleaner
 {
@@ -45,7 +45,7 @@ internal static partial class RamCacheCleaner
         return (bytes / 1073741824.0).ToString("F2") + " ГиБ";
     }
 
-    private static void FlushFileCache()
+    private static void ClearCache(bool purgeStandby)
     {
         const uint TokenQuery = 0x0008, TokenAdjustPrivileges = 0x0020;
         const uint PrivilegeEnabled = 0x0002;
@@ -58,7 +58,8 @@ internal static partial class RamCacheCleaner
         try
         {
             Luid luid;
-            if (!LookupPrivilegeValue(null, "SeIncreaseQuotaPrivilege", out luid))
+            string privilege = purgeStandby ? "SeProfileSingleProcessPrivilege" : "SeIncreaseQuotaPrivilege";
+            if (!LookupPrivilegeValue(null, privilege, out luid))
                 throw new Win32Exception(LastError());
             TokenPrivileges requested = new TokenPrivileges();
             requested.Count = 1;
@@ -72,10 +73,22 @@ internal static partial class RamCacheCleaner
                 throw new Win32Exception(error);
             restore = previous.Count != 0;
 
-            // Microsoft documents (SIZE_T)-1 for both sizes as a cache flush.
-            UIntPtr flush = UIntPtr.Size == 8 ? new UIntPtr(ulong.MaxValue) : new UIntPtr(uint.MaxValue);
-            if (!SetSystemFileCacheSize(flush, flush, 0))
-                throw new Win32Exception(LastError());
+            if (purgeStandby)
+            {
+                // Internal Windows memory-list interface. No other commands or fallback.
+                const int SystemMemoryListInformation = 0x50, MemoryPurgeStandbyList = 4;
+                int command = MemoryPurgeStandbyList;
+                int status = NtSetSystemInformation(SystemMemoryListInformation, ref command, sizeof(int));
+                if (status != 0)
+                    throw new Win32Exception((int)RtlNtStatusToDosError(status),
+                        "Windows отклонила очистку Standby. NTSTATUS 0x" + status.ToString("X8"));
+            }
+            else
+            {
+                UIntPtr flush = UIntPtr.Size == 8 ? new UIntPtr(ulong.MaxValue) : new UIntPtr(uint.MaxValue);
+                if (!SetSystemFileCacheSize(flush, flush, 0))
+                    throw new Win32Exception(LastError());
+            }
         }
         finally
         {
@@ -100,10 +113,29 @@ internal static partial class RamCacheCleaner
         }
     }
 
+    private static ulong? ShowMemory()
+    {
+        ulong available = ReadAvailable();
+        ulong? standby = ReadStandby(ref available);
+        Console.WriteLine("Доступная RAM     {0}", GiB(available));
+        Console.WriteLine("Включая Standby   {0}", standby.HasValue ? GiB(standby.Value) : "нет данных");
+        return standby;
+    }
+
+    // Internal child results must stay distinct from positive Win32 errors.
+    private const int Unconfirmed = -3, StandbyEmpty = -4, CountersUnavailable = -5;
+    private static string StandbyMessage(int result)
+    {
+        if (result == StandbyEmpty) return "Standby уже пуста. Запрос очистки не отправлялся.";
+        if (result == CountersUnavailable) return "Счётчики недоступны. Запрос очистки не отправлялся.";
+        return "Запрос выполнен. Снижение Standby не подтверждено. Повторной попытки не было.";
+    }
+
     private static int Run(string[] args)
     {
         bool checkOnly = args.Length == 1 && args[0] == "--check";
-        bool elevatedChild = args.Length == 1 && args[0] == "--elevated";
+        bool purge = args.Length == 1 && args[0] == "--elevated-standby";
+        bool elevatedChild = purge || (args.Length == 1 && args[0] == "--elevated");
         if (args.Length != 0 && !checkOnly && !elevatedChild)
         {
             Console.Error.WriteLine("Неизвестный параметр. Для диагностики используйте --check.");
@@ -111,30 +143,60 @@ internal static partial class RamCacheCleaner
         }
         try
         {
-            if (checkOnly)
+            Console.WriteLine("RamCacheCleaner 1.1.0\n");
+            if (!elevatedChild)
             {
-                Console.WriteLine("Доступная RAM: {0}", GiB(ReadAvailable()));
-                Console.WriteLine("Проверка завершена. Очистка не выполнялась.");
-                return 0;
+                ShowMemory();
+                int mode = checkOnly ? 0 : ChooseMode();
+                if (mode == 0)
+                {
+                    Console.WriteLine("Очистка не выполнялась.");
+                    return 0;
+                }
+                purge = mode == 1;
             }
             if (!IsAdministrator())
             {
                 if (elevatedChild)
                     throw new UnauthorizedAccessException("Нет прав администратора.");
-                Console.WriteLine("Для очистки файлового кэша Windows запросит права администратора.");
-                int code = RunElevated();
+                Console.WriteLine("Для очистки Windows запросит права администратора.");
+                int code = RunElevated(purge);
                 if (code == 0) return 0;
-                Console.Error.WriteLine("Ошибка при очистке (код {0}). {1}", code, new Win32Exception(code).Message);
+                bool standbyResult = purge && (code == Unconfirmed || code == StandbyEmpty || code == CountersUnavailable);
+                if (standbyResult)
+                    Console.Error.WriteLine(StandbyMessage(code));
+                else
+                    Console.Error.WriteLine("Ошибка при очистке (код {0}). {1}", code, new Win32Exception(code).Message);
                 PauseIfInteractive();
-                return 1;
+                return standbyResult ? 3 : 1;
             }
 
-            Console.WriteLine("Очистка файлового кэша Windows");
-            Console.WriteLine("Доступная RAM до: {0}", GiB(ReadAvailable()));
-            FlushFileCache();
-            Console.WriteLine("Windows приняла запрос на очистку файлового кэша.");
-            Console.WriteLine("Доступная RAM после: {0}", GiB(ReadAvailable()));
-            Console.WriteLine("Показатели меняются в реальном времени.");
+            Console.WriteLine(purge ? "Очистка Standby" : "Сокращение активного файлового кэша");
+            Console.WriteLine("\nДо операции");
+            ulong? before = ShowMemory();
+            if (purge && (!before.HasValue || before.Value == 0))
+            {
+                int reason = before.HasValue ? StandbyEmpty : CountersUnavailable;
+                Console.WriteLine(StandbyMessage(reason));
+                if (!elevatedChild) PauseIfInteractive();
+                return elevatedChild ? reason : 3;
+            }
+            ClearCache(purge);
+            if (purge) WaitForCounters();
+            Console.WriteLine("\nПосле операции");
+            ulong? after = ShowMemory();
+            if (purge)
+            {
+                if (!after.HasValue || after.Value >= before.Value)
+                {
+                    Console.WriteLine(StandbyMessage(Unconfirmed));
+                    if (!elevatedChild) PauseIfInteractive();
+                    return elevatedChild ? Unconfirmed : 3;
+                }
+                Console.WriteLine("Standby уменьшилась на {0:F1} МиБ.", (before.Value - after.Value) / 1048576.0);
+            }
+            else Console.WriteLine("Windows приняла запрос. Список Standby отдельно не очищался.");
+            Console.WriteLine("Доступная память уже включает Standby и может почти не измениться.");
             PauseIfInteractive();
             return 0;
         }

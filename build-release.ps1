@@ -1,14 +1,14 @@
 $ErrorActionPreference = 'Stop'
 & (Join-Path $PSScriptRoot 'build.ps1')
 $dist = Join-Path $PSScriptRoot 'dist'
-$stage = Join-Path $dist 'RamCacheCleaner-v1.0.1'
+$stage = Join-Path $dist 'RamCacheCleaner-v1.1.0'
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 foreach ($name in @('RamCacheCleaner.exe', 'README.md', 'README.ru.md')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $stage $name) -Force
 }
 $hash = (Get-FileHash -LiteralPath (Join-Path $stage 'RamCacheCleaner.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
 [System.IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS.txt'), "$hash  RamCacheCleaner.exe`r`n", [System.Text.Encoding]::ASCII)
-$zip = Join-Path $dist 'RamCacheCleaner-v1.0.1-windows.zip'
+$zip = Join-Path $dist 'RamCacheCleaner-v1.1.0-windows.zip'
 $files = 'RamCacheCleaner.exe', 'README.md', 'README.ru.md', 'SHA256SUMS.txt'
 $paths = foreach ($name in $files) { Join-Path $stage $name }
 Compress-Archive -LiteralPath $paths -DestinationPath $zip -Force
