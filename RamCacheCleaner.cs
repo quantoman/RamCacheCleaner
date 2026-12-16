@@ -1,15 +1,16 @@
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
 [assembly: AssemblyTitle("RamCacheCleaner")]
 [assembly: AssemblyDescription("Windows file system cache flush utility")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
-internal static class RamCacheCleaner
+internal static partial class RamCacheCleaner
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct MemoryStatus
@@ -30,41 +31,12 @@ internal static class RamCacheCleaner
         public uint Attributes;
     }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetSystemFileCacheSize(UIntPtr min, UIntPtr max, uint flags);
-
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetCurrentProcess();
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(IntPtr handle);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-
-    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool LookupPrivilegeValue(string system, string name, out Luid luid);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool AdjustTokenPrivileges(IntPtr token,
-        [MarshalAs(UnmanagedType.Bool)] bool disableAll, ref TokenPrivileges state,
-        uint length, out TokenPrivileges previous, out uint returnLength);
-
     private static ulong ReadAvailable()
     {
         MemoryStatus status = new MemoryStatus();
         status.Length = (uint)Marshal.SizeOf(typeof(MemoryStatus));
         if (!GlobalMemoryStatusEx(ref status))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+            throw new Win32Exception(LastError());
         return status.AvailPhys;
     }
 
@@ -79,7 +51,7 @@ internal static class RamCacheCleaner
         const uint PrivilegeEnabled = 0x0002;
         IntPtr token;
         if (!OpenProcessToken(GetCurrentProcess(), TokenQuery | TokenAdjustPrivileges, out token))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
+            throw new Win32Exception(LastError());
 
         TokenPrivileges previous = new TokenPrivileges();
         bool restore = false;
@@ -87,7 +59,7 @@ internal static class RamCacheCleaner
         {
             Luid luid;
             if (!LookupPrivilegeValue(null, "SeIncreaseQuotaPrivilege", out luid))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                throw new Win32Exception(LastError());
             TokenPrivileges requested = new TokenPrivileges();
             requested.Count = 1;
             requested.Luid = luid;
@@ -95,7 +67,7 @@ internal static class RamCacheCleaner
             uint returned;
             bool adjusted = AdjustTokenPrivileges(token, false, ref requested,
                 (uint)Marshal.SizeOf(typeof(TokenPrivileges)), out previous, out returned);
-            int error = Marshal.GetLastWin32Error();
+            int error = LastError();
             if (!adjusted || error != 0)
                 throw new Win32Exception(error);
             restore = previous.Count != 0;
@@ -103,64 +75,104 @@ internal static class RamCacheCleaner
             // Microsoft documents (SIZE_T)-1 for both sizes as a cache flush.
             UIntPtr flush = UIntPtr.Size == 8 ? new UIntPtr(ulong.MaxValue) : new UIntPtr(uint.MaxValue);
             if (!SetSystemFileCacheSize(flush, flush, 0))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                throw new Win32Exception(LastError());
         }
         finally
         {
-            if (restore)
+            try
             {
-                TokenPrivileges ignored;
-                uint returned;
-                bool ok = AdjustTokenPrivileges(token, false, ref previous,
-                    (uint)Marshal.SizeOf(typeof(TokenPrivileges)), out ignored, out returned);
-                int error = Marshal.GetLastWin32Error();
-                if (!ok || error != 0)
-                    Console.Error.WriteLine("Предупреждение: не удалось восстановить привилегию (код {0}).", error);
+                if (restore)
+                {
+                    TokenPrivileges ignored;
+                    uint returned;
+                    bool ok = AdjustTokenPrivileges(token, false, ref previous,
+                        (uint)Marshal.SizeOf(typeof(TokenPrivileges)), out ignored, out returned);
+                    int error = LastError();
+                    if (!ok || error != 0)
+                        throw new Win32Exception(error, "Не удалось восстановить привилегию процесса.");
+                }
             }
-            CloseHandle(token);
+            finally
+            {
+                if (!CloseHandle(token))
+                    throw new Win32Exception(LastError(), "Не удалось закрыть дескриптор токена.");
+            }
+        }
+    }
+
+    private static int Run(string[] args)
+    {
+        bool checkOnly = args.Length == 1 && args[0] == "--check";
+        bool elevatedChild = args.Length == 1 && args[0] == "--elevated";
+        if (args.Length != 0 && !checkOnly && !elevatedChild)
+        {
+            Console.Error.WriteLine("Неизвестный параметр. Для диагностики используйте --check.");
+            return 2;
+        }
+        try
+        {
+            if (checkOnly)
+            {
+                Console.WriteLine("Доступная RAM: {0}", GiB(ReadAvailable()));
+                Console.WriteLine("Проверка завершена. Очистка не выполнялась.");
+                return 0;
+            }
+            if (!IsAdministrator())
+            {
+                if (elevatedChild)
+                    throw new UnauthorizedAccessException("Нет прав администратора.");
+                Console.WriteLine("Для очистки файлового кэша Windows запросит права администратора.");
+                int code = RunElevated();
+                if (code == 0) return 0;
+                Console.Error.WriteLine("Ошибка при очистке (код {0}). {1}", code, new Win32Exception(code).Message);
+                PauseIfInteractive();
+                return 1;
+            }
+
+            Console.WriteLine("Очистка файлового кэша Windows");
+            Console.WriteLine("Доступная RAM до: {0}", GiB(ReadAvailable()));
+            FlushFileCache();
+            Console.WriteLine("Windows приняла запрос на очистку файлового кэша.");
+            Console.WriteLine("Доступная RAM после: {0}", GiB(ReadAvailable()));
+            Console.WriteLine("Показатели меняются в реальном времени.");
+            PauseIfInteractive();
+            return 0;
+        }
+        catch (Win32Exception ex)
+        {
+            Console.Error.WriteLine("Ошибка Windows {0}. {1}", ex.NativeErrorCode, ex.Message);
+            if (elevatedChild && ex.NativeErrorCode > 0) return ex.NativeErrorCode;
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("Ошибка. {0}", ex.Message);
+            return 1;
         }
     }
 
     private static int Main(string[] args)
     {
-        try { Console.OutputEncoding = new UTF8Encoding(false); }
-        catch (Exception) { }
-        bool checkOnly = args.Length == 1 && args[0] == "--check";
-        if (args.Length != 0 && !checkOnly)
-        {
-            Console.Error.WriteLine("Неизвестный параметр. Допустим только --check.");
-            return 2;
-        }
-        int result = 0;
+        Encoding original = null;
+        bool changed = false;
         try
         {
-            Console.WriteLine("Очистка файлового кэша Windows");
-            Console.WriteLine();
-            Console.WriteLine("Доступная RAM до: {0}", GiB(ReadAvailable()));
-            if (checkOnly)
+            try
             {
-                Console.WriteLine("Проверка завершена. Очистка не выполнялась.");
+                original = Console.OutputEncoding;
+                Console.OutputEncoding = new UTF8Encoding(false);
+                changed = true;
             }
-            else
+            catch (IOException) { /* No attached console. Keep the default encoding. */ }
+            return Run(args);
+        }
+        finally
+        {
+            if (changed)
             {
-                FlushFileCache();
-                Console.WriteLine("Windows приняла запрос на очистку файлового кэша.");
-                Console.WriteLine("Доступная RAM после: {0}", GiB(ReadAvailable()));
-                Console.WriteLine("Показатели меняются в реальном времени.");
+                try { Console.OutputEncoding = original; }
+                catch (IOException) { /* Console detached during execution. */ }
             }
         }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine("Операция не завершена: {0}", ex.Message);
-            Console.Error.WriteLine("Код ошибки: {0}", ex is Win32Exception ? ((Win32Exception)ex).NativeErrorCode : ex.HResult);
-            result = 1;
-        }
-        if (!checkOnly && !Console.IsInputRedirected)
-        {
-            Console.WriteLine();
-            Console.WriteLine("Нажмите любую клавишу для выхода.");
-            Console.ReadKey(true);
-        }
-        return result;
     }
 }
